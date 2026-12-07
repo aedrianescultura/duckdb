@@ -1,0 +1,61 @@
+# name: test/sql/index/art/storage/test_art_async_prefetch.test
+# description: Test batch constraint verification against a persisted ART
+# group: [storage]
+
+load {TEST_DIR}/art_async_prefetch.db
+
+statement ok
+CREATE TABLE keys(k BIGINT UNIQUE)
+
+statement ok
+INSERT INTO keys SELECT i * 7919 FROM range(50000) r(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=4
+
+statement ok
+INSERT INTO keys SELECT (i + 100000) * 7919 FROM range(10000) r(i)
+
+query I
+SELECT count(*) FROM keys
+----
+60000
+
+statement error
+INSERT INTO keys
+SELECT CASE WHEN i = 9999 THEN 7919 ELSE (i + 200000) * 7919 END
+FROM range(10000) r(i)
+----
+<REGEX>:.*Duplicate key.*
+
+query I
+SELECT count(*) FROM keys
+----
+60000
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=0
+
+statement ok
+INSERT INTO keys SELECT (i + 300000) * 7919 FROM range(1000) r(i)
+
+query I
+SELECT count(*) FROM keys
+----
+61000

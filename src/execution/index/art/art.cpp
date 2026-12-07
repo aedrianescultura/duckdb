@@ -2,6 +2,7 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database.hpp"
 
 #include "duckdb/common/types/conflict_manager.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -25,6 +26,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
+#include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/storage/index_storage_info.hpp"
 #include "duckdb/storage/metadata/metadata_reader.hpp"
 #include "duckdb/storage/storage_info.hpp"
@@ -35,9 +37,41 @@
 #include "duckdb/storage/checkpoint/table_index_writer.hpp"
 #include "duckdb/storage/partial_block_manager.hpp"
 #include "duckdb/storage/table/table_index_list.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include <utility>
 
 namespace duckdb {
+
+class ARTPrefetchTask : public BaseExecutorTask {
+public:
+	ARTPrefetchTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p)
+	    : BaseExecutorTask(executor), task(std::move(task_p)) {
+	}
+
+	void ExecuteTask() override {
+		task->Execute();
+	}
+
+private:
+	unique_ptr<AsyncTask> task;
+};
+
+static void ExecutePrefetchTasks(Context &context, vector<unique_ptr<AsyncTask>> tasks) {
+	if (tasks.empty()) {
+		return;
+	}
+	if (tasks.size() == 1) {
+		tasks[0]->Execute();
+		return;
+	}
+	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
+	for (auto &task : tasks) {
+		executor.ScheduleTask(make_uniq<ARTPrefetchTask>(executor, std::move(task)));
+	}
+	executor.WorkOnTasks();
+}
 
 enum class ARTScanType : uint8_t {
 	//! Equality lookup for one key.
@@ -1078,6 +1112,134 @@ void ART::VerifyLeaf(const NodePtr &leaf_ptr, const ARTKey &key, DeleteIndexInfo
 	manager.AddSecondHit(i, *row_id_it);
 }
 
+void ART::LookupBatch(const unsafe_vector<ARTKey> &keys, vector<OptionalNodePtr> &results) const {
+	struct LookupState {
+		NodePtr node;
+		idx_t depth = 0;
+		bool active = true;
+	};
+
+	vector<LookupState> states(keys.size());
+	results.clear();
+	results.resize(keys.size());
+	idx_t active_count = 0;
+	for (idx_t i = 0; i < states.size(); i++) {
+		states[i].node = root_ptr;
+		states[i].active = root_ptr.HasMetadata() && !keys[i].Empty();
+		active_count += states[i].active;
+	}
+
+	while (active_count > 0) {
+		vector<shared_ptr<BlockHandle>> handles;
+		handles.reserve(active_count);
+		for (const auto &state : states) {
+			if (!state.active || state.node.IsAnyLeaf() || state.node.GetGateStatus() == GateStatus::GATE_SET) {
+				continue;
+			}
+			auto &allocator = NodePtr::GetAllocator(*this, state.node.GetType());
+			auto block_handle = allocator.GetBlockHandleForPrefetch(state.node);
+			if (block_handle) {
+				handles.push_back(std::move(block_handle));
+			}
+		}
+		if (!handles.empty()) {
+			vector<shared_ptr<BlockHandle>> claimed_handles;
+			{
+				lock_guard<mutex> prefetch_guard(lookup_prefetch_lock);
+				for (auto &handle : handles) {
+					if (handle->GetMemory().GetState() == BlockState::BLOCK_LOADED) {
+						continue;
+					}
+					if (lookup_prefetch_inflight.insert(handle->BlockId()).second) {
+						claimed_handles.push_back(handle);
+					}
+				}
+			}
+
+			auto &buffer_manager = (*allocators)[0]->buffer_manager;
+			auto &context = db.GetDatabase().GetContext();
+			try {
+				vector<unique_ptr<AsyncTask>> tasks;
+				tasks.reserve(claimed_handles.size());
+				for (auto &handle : claimed_handles) {
+					auto io_size = handle->GetBlockAllocSize();
+					tasks.push_back(make_uniq<CallbackAsyncTask>(
+					    [&buffer_manager, &context, handle]() mutable {
+						    auto pinned_handle = buffer_manager.Pin(context, handle);
+					    },
+					    io_size));
+				}
+				ExecutePrefetchTasks(context, std::move(tasks));
+			} catch (...) {
+				lock_guard<mutex> prefetch_guard(lookup_prefetch_lock);
+				for (auto &handle : claimed_handles) {
+					lookup_prefetch_inflight.erase(handle->BlockId());
+				}
+				lookup_prefetch_cv.notify_all();
+				throw;
+			}
+
+			unique_lock<mutex> prefetch_guard(lookup_prefetch_lock);
+			for (auto &handle : claimed_handles) {
+				lookup_prefetch_inflight.erase(handle->BlockId());
+			}
+			lookup_prefetch_cv.notify_all();
+			lookup_prefetch_cv.wait(prefetch_guard, [&]() {
+				for (auto &handle : handles) {
+					if (lookup_prefetch_inflight.find(handle->BlockId()) != lookup_prefetch_inflight.end()) {
+						return false;
+					}
+				}
+				return true;
+			});
+		}
+
+		for (idx_t i = 0; i < states.size(); i++) {
+			auto &state = states[i];
+			if (!state.active) {
+				continue;
+			}
+			if (state.node.IsAnyLeaf() || state.node.GetGateStatus() == GateStatus::GATE_SET) {
+				results[i] = state.node;
+				state.active = false;
+				active_count--;
+				continue;
+			}
+
+			if (state.node.GetType() == NType::PREFIX) {
+				ConstNodeHandle handle(*this, state.node);
+				auto data = handle.GetPtr();
+				auto child_ptr = ConstPrefixHandle::ChildRef(*this, handle);
+				bool matches = true;
+				for (idx_t prefix_idx = 0; prefix_idx < data[PrefixCount()]; prefix_idx++) {
+					if (data[prefix_idx] != keys[i][state.depth]) {
+						matches = false;
+						break;
+					}
+					state.depth++;
+				}
+				if (matches) {
+					state.node = child_ptr;
+					continue;
+				}
+				state.active = false;
+				active_count--;
+				continue;
+			}
+
+			D_ASSERT(state.depth < keys[i].len);
+			auto child_ptr = state.node.GetChildNode(*this, keys[i][state.depth]);
+			if (child_ptr) {
+				state.node = child_ptr.Get();
+				state.depth++;
+				continue;
+			}
+			state.active = false;
+			active_count--;
+		}
+	}
+}
+
 void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictManager &manager) {
 	// Lock the index during constraint checking.
 	IndexLock l(*this);
@@ -1089,6 +1251,8 @@ void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictMana
 	ArenaAllocator arena_allocator(BufferAllocator::Get(db));
 	unsafe_vector<ARTKey> keys(expr_chunk.size());
 	GenerateKeys<>(arena_allocator, expr_chunk, keys);
+	vector<OptionalNodePtr> leaf_ptrs;
+	LookupBatch(keys, leaf_ptrs);
 
 	optional_idx conflict_idx;
 	for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
@@ -1099,7 +1263,7 @@ void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictMana
 			continue;
 		}
 
-		auto leaf_ptr = ARTOperator::Lookup(*this, root_ptr, keys[i], 0);
+		auto &leaf_ptr = leaf_ptrs[i];
 		if (!leaf_ptr) {
 			continue;
 		}
