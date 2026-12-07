@@ -53,6 +53,15 @@ FixedSizeAllocator::FixedSizeAllocator(const idx_t segment_size, BlockManager &b
 	bitmask_offset = bitmask_count * sizeof(validity_t);
 }
 
+shared_ptr<BlockHandle> FixedSizeAllocator::GetBlockHandleForPrefetch(const IndexPointer ptr) const {
+	auto &buffer = GetBuffer(ptr);
+	lock_guard<mutex> guard(buffer.lock);
+	if (buffer.InMemory() || !buffer.OnDisk()) {
+		return nullptr;
+	}
+	return buffer.block_handle;
+}
+
 IndexPointer FixedSizeAllocator::New() {
 	// No more free segments available.
 	if (!buffer_with_free_space.IsValid()) {

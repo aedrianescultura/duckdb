@@ -9,6 +9,8 @@
 #pragma once
 
 #include "duckdb/common/array.hpp"
+#include "duckdb/common/condition_variable.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/execution/index/index_type.hpp"
 #include "duckdb/execution/index/art/node.hpp"
@@ -194,6 +196,10 @@ private:
 	ART(const ART &src, shared_ptr<AllocatorArray> allocators_ptr);
 	//! The number of bytes fitting in the prefix.
 	uint8_t prefix_count;
+	//! Coordinates exact block prefetches between concurrent batch lookups.
+	mutable mutex lookup_prefetch_lock;
+	mutable condition_variable lookup_prefetch_cv;
+	mutable unordered_set<block_id_t> lookup_prefetch_inflight;
 
 	//! Returns how many allocators are used based on the target serialization format.
 	static uint8_t GetAllocatorCount(ARTSerializationFormat format);
@@ -211,6 +217,7 @@ private:
 	string GenerateConstraintErrorMessage(VerifyExistenceType verify_type, const string &key_name) const;
 	void VerifyLeaf(const NodePtr &leaf_ptr, const ARTKey &key, DeleteIndexInfo delete_index_info,
 	                ConflictManager &manager, optional_idx &conflict_idx, idx_t i) const;
+	void LookupBatch(const unsafe_vector<ARTKey> &keys, vector<OptionalNodePtr> &results) const;
 	void VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictManager &manager) override
 	    DUCKDB_EXCLUDES(lock);
 	string GetConstraintViolationMessage(VerifyExistenceType verify_type, idx_t failed_index,
