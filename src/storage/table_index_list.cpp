@@ -263,7 +263,7 @@ void TableIndexList::RemoveIndex(idx_t index_oid) {
 }
 
 bool TableIndexList::HasUniqueIndexes() const {
-	annotated_lock_guard lock(index_entries_lock);
+	annotated_shared_lock lock(index_entries_lock);
 	for (const auto &entry : index_entries) {
 		if (entry->IsUnique()) {
 			return true;
@@ -274,7 +274,7 @@ bool TableIndexList::HasUniqueIndexes() const {
 
 void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> delete_indexes, DataChunk &chunk,
                                          optional_ptr<ConflictManager> manager) const {
-	annotated_lock_guard lock(index_entries_lock);
+	annotated_shared_lock lock(index_entries_lock);
 	if (!manager) {
 		for (const auto &entry : index_entries) {
 			if (!entry->IsUnique() || entry->IsDeferred() || entry->GetIndexType() != ART::TYPE_NAME) {
@@ -520,7 +520,7 @@ void TableIndexList::Bind(ClientContext &context, DataTableInfo &table_info, con
 
 shared_ptr<IndexEntry> TableIndexList::FindForeignKeyIndex(const vector<PhysicalIndex> &fk_keys,
                                                            const ForeignKeyType fk_type) {
-	annotated_lock_guard lock(index_entries_lock);
+	annotated_shared_lock lock(index_entries_lock);
 	for (auto &entry : index_entries) {
 		if (entry->IsForeignKeyIndex(fk_keys, fk_type)) {
 			return entry;
@@ -537,7 +537,7 @@ void TableIndexList::VerifyForeignKey(optional_ptr<const TableIndexList> delete_
 	                         : ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE;
 
 	// Check whether the chunk can be inserted in or deleted from the referenced table storage.
-	annotated_lock_guard lock(index_entries_lock);
+	annotated_shared_lock lock(index_entries_lock);
 	shared_ptr<IndexEntry> entry;
 	for (const auto &candidate : index_entries) {
 		if (candidate->IsForeignKeyIndex(fk_keys, fk_type)) {

@@ -1,0 +1,69 @@
+# name: test/sql/index/art/constraints/test_art_concurrent_verification.test
+# description: Test concurrent verification against a persisted unique ART
+# group: [constraints]
+
+load {TEST_DIR}/art_concurrent_verification.db
+
+statement ok
+CREATE TABLE keys(a BIGINT, b BIGINT, s VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX keys_unique ON keys ((a + b), (lower(s)))
+
+statement ok
+INSERT INTO keys SELECT i * 100000, i, 'seed_' || i FROM range(50000) r(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+# Exercise expression evaluation and cold persisted-ART lookups from several connections at once.
+concurrentloop threadid 0 8
+
+statement ok
+INSERT INTO keys
+SELECT 1000000000 + {threadid} * 10000000 + i * 1000, i, 'worker_' || {threadid} || '_' || i
+FROM range(2000) r(i)
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM keys),
+       (SELECT count(*) FROM (SELECT a + b, lower(s) FROM keys GROUP BY ALL))
+----
+66000	66000
+
+# Concurrent verification of one new key must allow exactly one insert.
+concurrentloop threadid 0 8
+
+statement maybe
+INSERT INTO keys VALUES (9000000000, 7, 'contended')
+----
+violat
+
+endloop
+
+query I
+SELECT count(*) FROM keys WHERE a + b = 9000000007 AND lower(s) = 'contended'
+----
+1
+
+# Every verifier must still reject a key that is already in the persisted index.
+concurrentloop threadid 0 8
+
+statement error
+INSERT INTO keys VALUES (0, 0, 'seed_0')
+----
+violat
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM keys),
+       (SELECT count(*) FROM (SELECT a + b, lower(s) FROM keys GROUP BY ALL))
+----
+66001	66001

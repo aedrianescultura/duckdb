@@ -31,6 +31,7 @@ class IndexDeltas;
 class IndexEntry;
 
 struct DUCKDB_CAPABILITY("mutex") DUCKDB_SCOPED_CAPABILITY IndexLock;
+struct DUCKDB_CAPABILITY("mutex") DUCKDB_SCOPED_CAPABILITY IndexReadLock;
 struct IndexScanState;
 
 enum class IndexAppendMode : uint8_t { DEFAULT = 0, IGNORE_DUPLICATES = 1, INSERT_DUPLICATES = 2 };
@@ -58,6 +59,7 @@ enum class IndexDeltaType : uint8_t { DELETED_ROWS_IN_USE, ADDED_DATA, REMOVED_D
 //! The index is an abstract base class that serves as the basis for indexes
 class BoundIndex : public Index {
 	friend struct IndexLock;
+	friend struct IndexReadLock;
 
 public:
 	BoundIndex(const Identifier &name, const string &index_type, IndexConstraintType index_constraint_type,
@@ -223,8 +225,8 @@ protected:
 	//! Merges a delta into this index, using the append mode for added rows
 	virtual ErrorData MergeDelta(IndexDeltaType type, BoundIndex &delta_index, IndexAppendMode append_mode);
 
-	//! Lock used for any changes to the index
-	mutable annotated_mutex lock;
+	//! Lock protecting index reads and changes.
+	mutable annotated_shared_mutex lock;
 
 	//! The vector of bound expressions to generate the Index keys based on a data chunk.
 	//! The leaves of the bound expressions are BoundReferenceExpressions.
@@ -237,6 +239,8 @@ protected:
 private:
 	//! Expression executor to execute the index expressions
 	mutable ExpressionExecutor executor;
+	//! The expression executor keeps per-execution state and cannot be used concurrently.
+	mutable mutex executor_lock;
 
 	//! Bind the unbound expressions of the index
 	unique_ptr<Expression> BindExpression(unique_ptr<Expression> expr);

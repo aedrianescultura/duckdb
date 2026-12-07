@@ -143,6 +143,7 @@ idx_t BoundIndex::GetInMemorySize() const {
 }
 
 void BoundIndex::ExecuteExpressions(DataChunk &input, DataChunk &result) const {
+	lock_guard<mutex> guard(executor_lock);
 	executor.Execute(input, result);
 }
 
