@@ -237,10 +237,13 @@ protected:
 	vector<unique_ptr<Expression>> bound_expressions;
 
 private:
-	//! Expression executor to execute the index expressions
-	mutable ExpressionExecutor executor;
-	//! The expression executor keeps per-execution state and cannot be used concurrently.
-	mutable mutex executor_lock;
+	//! Column indices when every bound expression is a direct BoundReferenceExpression of matching type.
+	vector<column_t> simple_column_refs;
+
+	//! Returns true when expression evaluation can reference input columns directly without ExpressionExecutor.
+	bool HasSimpleColumnRefs() const {
+		return !simple_column_refs.empty();
+	}
 
 	//! Bind the unbound expressions of the index
 	unique_ptr<Expression> BindExpression(unique_ptr<Expression> expr);

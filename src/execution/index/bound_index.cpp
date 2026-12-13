@@ -23,13 +23,27 @@ BoundIndex::BoundIndex(const Identifier &name, const string &index_type, IndexCo
                        const vector<column_t> &column_ids, TableIOManager &table_io_manager,
                        const vector<unique_ptr<Expression>> &unbound_expressions_p, AttachedDatabase &db)
     : Index(column_ids, table_io_manager, db), name(name), index_type(index_type),
-      index_constraint_type(index_constraint_type), executor(db.GetDatabase()) {
+      index_constraint_type(index_constraint_type) {
+	bool all_simple_refs = !unbound_expressions_p.empty();
 	for (auto &expr : unbound_expressions_p) {
 		types.push_back(expr->GetReturnType().InternalType());
 		logical_types.push_back(expr->GetReturnType());
 		unbound_expressions.emplace_back(expr->Copy());
 		bound_expressions.push_back(BindExpression(expr->Copy()));
-		executor.AddExpression(*bound_expressions.back());
+		const auto &bound_expr = *bound_expressions.back();
+		if (all_simple_refs && bound_expr.GetExpressionClass() == ExpressionClass::BOUND_REF &&
+		    bound_expr.GetReturnType() == logical_types.back()) {
+			simple_column_refs.push_back(bound_expr.Cast<BoundReferenceExpression>().Index());
+		} else {
+			all_simple_refs = false;
+		}
+	}
+	if (!all_simple_refs) {
+		simple_column_refs.clear();
+		if (!bound_expressions.empty()) {
+			// Validate that index expressions can initialize without a ClientContext.
+			ExpressionExecutor validation_executor(db.GetDatabase(), bound_expressions);
+		}
 	}
 }
 
@@ -143,8 +157,29 @@ idx_t BoundIndex::GetInMemorySize() const {
 }
 
 void BoundIndex::ExecuteExpressions(DataChunk &input, DataChunk &result) const {
-	lock_guard<mutex> guard(executor_lock);
-	executor.Execute(input, result);
+	if (HasSimpleColumnRefs()) {
+		if (result.ColumnCount() == 0) {
+			result.data.reserve(simple_column_refs.size());
+			for (idx_t i = 0; i < simple_column_refs.size(); i++) {
+				D_ASSERT(simple_column_refs[i] < input.ColumnCount());
+				D_ASSERT(input.data[simple_column_refs[i]].GetType() == logical_types[i]);
+				result.data.emplace_back(Vector::Ref(input.data[simple_column_refs[i]]));
+			}
+		} else {
+			D_ASSERT(result.ColumnCount() == simple_column_refs.size());
+			for (idx_t i = 0; i < simple_column_refs.size(); i++) {
+				D_ASSERT(simple_column_refs[i] < input.ColumnCount());
+				result.data[i].Reference(input.data[simple_column_refs[i]]);
+			}
+		}
+		result.SetCardinalityUnsafe(input.size());
+		return;
+	}
+	if (result.ColumnCount() == 0) {
+		result.Initialize(Allocator::DefaultAllocator(), logical_types);
+	}
+	ExpressionExecutor local_executor(db.GetDatabase(), bound_expressions);
+	local_executor.Execute(input, result);
 }
 
 idx_t BoundIndex::UnboundExpressionCount() const {

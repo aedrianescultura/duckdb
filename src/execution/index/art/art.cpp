@@ -684,7 +684,6 @@ ErrorData ART::Append(IndexLock &l, DataChunk &chunk, Vector &row_ids, IndexAppe
 	l.AssertHeld(*this);
 	// Execute all column expressions before inserting the data chunk.
 	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
 	try {
 		ExecuteExpressions(chunk, expr_chunk);
 	} catch (std::exception &ex) {
@@ -734,7 +733,6 @@ idx_t ART::TryDelete(IndexLock &state, DataChunk &entries, Vector &row_ids, opti
 	auto row_count = entries.size();
 
 	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
 	ExecuteExpressions(entries, expr_chunk);
 
 	ArenaAllocator allocator(BufferAllocator::Get(db));
@@ -959,11 +957,7 @@ ARTSearchResult ART::ScanRange(ARTIndexScanState &scan_state, RowIdVectorOutput 
 // More Constraint Checking
 //===--------------------------------------------------------------------===//
 
-string ART::GenerateErrorKeyName(DataChunk &input, idx_t row_idx) const {
-	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
-	ExecuteExpressions(input, expr_chunk);
-
+string ART::FormatErrorKeyName(DataChunk &expr_chunk, idx_t row_idx) const {
 	string key_name;
 	for (idx_t k = 0; k < expr_chunk.ColumnCount(); k++) {
 		if (k > 0) {
@@ -972,6 +966,12 @@ string ART::GenerateErrorKeyName(DataChunk &input, idx_t row_idx) const {
 		key_name += unbound_expressions[k]->GetName() + ": " + expr_chunk.data[k].GetValue(row_idx).ToString();
 	}
 	return key_name;
+}
+
+string ART::GenerateErrorKeyName(DataChunk &input, idx_t row_idx) const {
+	DataChunk expr_chunk;
+	ExecuteExpressions(input, expr_chunk);
+	return FormatErrorKeyName(expr_chunk, row_idx);
 }
 
 string ART::GenerateConstraintErrorMessage(VerifyExistenceType verify_type, const string &key_name) const {
@@ -1080,9 +1080,12 @@ void ART::VerifyLeaf(const NodePtr &leaf_ptr, const ARTKey &key, DeleteIndexInfo
 
 void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictManager &manager) {
 	IndexReadLock l(*this);
+	if (!root_ptr.HasMetadata() && manager.GetVerifyExistenceType() == VerifyExistenceType::APPEND) {
+		manager.FinishLookup();
+		return;
+	}
 
 	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
 	ExecuteExpressions(chunk, expr_chunk);
 
 	ArenaAllocator arena_allocator(BufferAllocator::Get(db));
@@ -1110,13 +1113,13 @@ void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictMana
 		return;
 	}
 
-	auto key_name = GenerateErrorKeyName(chunk, conflict_idx.GetIndex());
+	auto key_name = FormatErrorKeyName(expr_chunk, conflict_idx.GetIndex());
 	auto exception_msg = GenerateConstraintErrorMessage(manager.GetVerifyExistenceType(), key_name);
 	throw ConstraintException(exception_msg);
 }
 
 string ART::GetConstraintViolationMessage(VerifyExistenceType verify_type, idx_t failed_index, DataChunk &input) const {
-	IndexLock l(*this);
+	IndexReadLock l(*this);
 	auto key_name = GenerateErrorKeyName(input, failed_index);
 	auto exception_msg = GenerateConstraintErrorMessage(verify_type, key_name);
 	return exception_msg;

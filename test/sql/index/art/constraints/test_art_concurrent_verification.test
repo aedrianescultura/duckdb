@@ -67,3 +67,56 @@ SELECT (SELECT count(*) FROM keys),
        (SELECT count(*) FROM (SELECT a + b, lower(s) FROM keys GROUP BY ALL))
 ----
 66001	66001
+
+# Simple-column composite UNIQUE key (no expression) and ON CONFLICT under concurrent verification.
+statement ok
+CREATE TABLE simple_keys(k1 BIGINT, k2 BIGINT, k3 VARCHAR, UNIQUE (k1, k2, k3))
+
+statement ok
+INSERT INTO simple_keys SELECT i, i * 17, 'seed_' || i FROM range(50000) r(i)
+
+statement ok
+CREATE TABLE fk_parent(id BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO fk_parent SELECT i FROM range(50000) r(i)
+
+statement ok
+CREATE TABLE fk_child(pid BIGINT REFERENCES fk_parent(id))
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+concurrentloop threadid 0 8
+
+statement ok
+INSERT INTO simple_keys
+SELECT 1000000 + {threadid} * 10000 + i, i, 'w_' || {threadid} || '_' || i
+FROM range(2000) r(i)
+
+statement ok
+INSERT INTO simple_keys
+SELECT i, i * 17, 'seed_' || i
+FROM range(500) r(i)
+ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO fk_child SELECT (i * 97 + {threadid}) % 50000 FROM range(1000) r(i)
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM simple_keys),
+       (SELECT count(*) FROM (SELECT k1, k2, k3 FROM simple_keys GROUP BY ALL))
+----
+66000	66000
+
+query I
+SELECT count(*) FROM fk_child
+----
+8000
