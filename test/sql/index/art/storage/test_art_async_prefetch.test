@@ -59,3 +59,211 @@ query I
 SELECT count(*) FROM keys
 ----
 61000
+
+# Exercise both insert operators across multiple chunks.
+statement ok
+CREATE TABLE big_keys(k1 BIGINT, k2 VARCHAR, payload VARCHAR, UNIQUE(k1, k2))
+
+statement ok
+INSERT INTO big_keys SELECT i * 17, 'seed_' || i, 'p_' || i FROM range(200000) r(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=8
+
+statement ok
+SET preserve_insertion_order=true
+
+statement ok
+INSERT INTO big_keys SELECT (i + 1000000) * 17, 'b_' || i, 'pb_' || i FROM range(80000) r(i)
+
+query I
+SELECT count(*) FROM big_keys
+----
+280000
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=8
+
+statement ok
+SET preserve_insertion_order=false
+
+statement error
+INSERT INTO big_keys
+SELECT CASE WHEN i = 70000 THEN 17 ELSE (i + 2000000) * 17 END,
+       CASE WHEN i = 70000 THEN 'seed_1' ELSE 'u_' || i END,
+       'pu_' || i
+FROM range(80000) r(i)
+----
+<REGEX>:.*Duplicate key.*
+
+query I
+SELECT count(*) FROM big_keys
+----
+280000
+
+statement ok
+INSERT INTO big_keys SELECT (i + 2000000) * 17, 'u_' || i, 'pu_' || i FROM range(80000) r(i)
+
+query I
+SELECT count(*) FROM big_keys
+----
+360000
+
+# Tight memory_limit eviction during cold batch prefetch must still succeed.
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET memory_limit='64MB'
+
+statement ok
+SET threads=2
+
+statement ok
+SET async_threads=4
+
+statement ok
+INSERT INTO big_keys SELECT (i + 3000000) * 17, 'm_' || i, 'pm_' || i FROM range(20000) r(i)
+
+query I
+SELECT count(*) FROM big_keys
+----
+380000
+
+# Non-unique commit-time prefetch and subsequent deletion after a restart.
+statement ok
+CREATE TABLE nonunique_keys(k1 BIGINT, k2 VARCHAR)
+
+statement ok
+CREATE INDEX nonunique_idx ON nonunique_keys(k1, k2)
+
+statement ok
+INSERT INTO nonunique_keys SELECT i * 31, 'nu_' || i FROM range(100000) r(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=8
+
+statement ok
+INSERT INTO nonunique_keys SELECT (i + 200000) * 31, 'nu2_' || i FROM range(50000) r(i)
+
+query I
+SELECT count(*) FROM nonunique_keys
+----
+150000
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=8
+
+statement ok
+DELETE FROM nonunique_keys WHERE k1 < 31 * 10000
+
+query I
+SELECT count(*) FROM nonunique_keys
+----
+140000
+
+# A cold append followed by a short final vector must not reuse a previous vector's size.
+statement ok
+CREATE TABLE partial_tail(k BIGINT, payload INTEGER, s VARCHAR)
+
+statement ok
+CREATE INDEX partial_idx ON partial_tail(k, s)
+
+statement ok
+INSERT INTO partial_tail SELECT i, 0, 'seed_' || i FROM range(1000) r(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement ok
+SET threads=4
+
+statement ok
+SET async_threads=8
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO partial_tail
+SELECT i % 1000, i, 'longer_than_inline_' || i FROM range(131073) r(i)
+
+statement ok
+COMMIT
+
+statement ok
+CHECKPOINT
+
+restart
+
+query II
+SELECT count(*), sum(k) FROM partial_tail
+----
+132073	65936628
+
+query I
+SELECT payload FROM partial_tail WHERE k=72 AND s='longer_than_inline_131072'
+----
+131072
+
+# Null values, escaped bytes and common prefixes must survive checkpoint and duplicate checks.
+statement ok
+CREATE TABLE mixed_keys(a VARCHAR, b VARCHAR, c BIGINT, UNIQUE (a,b,c))
+
+statement ok
+INSERT INTO mixed_keys VALUES ('a', chr(1) || 'b', 1), ('a' || chr(1), 'b', 1),
+    ('a', chr(0) || 'b', 1), ('a' || chr(0), 'b', 1), ('', '', -1), (NULL, NULL, 0)
+
+statement ok
+CHECKPOINT
+
+restart
+
+statement error
+INSERT INTO mixed_keys VALUES ('fresh', 'key', 2), ('a', chr(0) || 'b', 1)
+----
+<REGEX>:.*Duplicate key.*
+
+statement ok
+INSERT INTO mixed_keys VALUES (NULL, NULL, 0), ('fresh', 'key', 2), ('a', NULL, 1), ('a', NULL, 1)
+
+query I
+SELECT count(*) FROM mixed_keys
+----
+10
