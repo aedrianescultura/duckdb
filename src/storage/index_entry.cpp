@@ -434,7 +434,7 @@ void IndexEntry::CommitBind(unique_ptr<BoundIndex> bound_index) {
 
 void IndexEntry::VerifyAppend(const shared_ptr<IndexEntry> &delete_entry, DataChunk &chunk,
                               optional_ptr<ConflictManager> manager) {
-	auto entry_lock = lock.GetExclusiveLock();
+	auto entry_lock = lock.GetSharedLock();
 	D_ASSERT(owned_index->IsBound());
 	auto &bound_index = owned_index->Cast<BoundIndex>();
 
@@ -459,7 +459,7 @@ void IndexEntry::VerifyAppend(const shared_ptr<IndexEntry> &delete_entry, DataCh
 
 void IndexEntry::VerifyForeignKey(const shared_ptr<IndexEntry> &delete_entry, DataChunk &chunk,
                                   ConflictManager &conflict_manager) {
-	auto entry_lock = lock.GetExclusiveLock();
+	auto entry_lock = lock.GetSharedLock();
 	D_ASSERT(owned_index->IsBound());
 	auto &bound_index = owned_index->Cast<BoundIndex>();
 

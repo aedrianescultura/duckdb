@@ -207,6 +207,7 @@ private:
 	ARTSearchResult SearchCloseRange(const ARTKey &lower_bound, const ARTKey &upper_bound, bool left_equal,
 	                                 bool right_equal, RowIdVectorOutput &row_ids) const;
 
+	string FormatErrorKeyName(DataChunk &expr_chunk, idx_t row) const;
 	string GenerateErrorKeyName(DataChunk &input, idx_t row) const;
 	string GenerateConstraintErrorMessage(VerifyExistenceType verify_type, const string &key_name) const;
 	void VerifyLeaf(const NodePtr &leaf_ptr, const ARTKey &key, DeleteIndexInfo delete_index_info,
