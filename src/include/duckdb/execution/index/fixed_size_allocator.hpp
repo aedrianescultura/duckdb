@@ -53,6 +53,16 @@ public:
 		return SegmentHandle(buffer, offset);
 	}
 
+	//! Returns a direct read-only pointer if the segment's buffer is already in memory, or nullptr otherwise.
+	inline const_data_ptr_t TryGetInMemoryPtr(const IndexPointer ptr) const {
+		auto &buffer = GetBuffer(ptr);
+		auto base_ptr = buffer.GetInMemoryDataFast();
+		if (DUCKDB_UNLIKELY(!base_ptr)) {
+			return nullptr;
+		}
+		return base_ptr + ptr.GetOffset() * segment_size + bitmask_offset;
+	}
+
 	//! Returns a pointer of type T to a segment. If dirty is false, then T must be a const class.
 	//! DEPRECATED. Use segment handles.
 	template <class T>

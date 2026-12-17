@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "duckdb/common/assert.hpp"
+#include "duckdb/common/likely.hpp"
 #include "duckdb/storage/block_packable.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/storage/buffer/buffer_handle.hpp"
@@ -67,6 +69,11 @@ private:
 		return buffer_handle.GetDataMutable();
 	}
 
+	//! Returns the in-memory data pointer without taking buffer.lock, or nullptr if not yet loaded.
+	inline data_ptr_t GetInMemoryDataFast() const {
+		return in_memory_data.load(std::memory_order_acquire);
+	}
+
 	//! Returns true, if the buffer is in-memory
 	bool InMemory() const {
 		return buffer_handle.IsValid();
@@ -89,6 +96,8 @@ private:
 
 	//! Load a buffer from disk, if not in memory.
 	void LoadFromDisk();
+	//! Acquires buffer.lock, ensures the buffer is loaded/pinned in memory, and publishes in_memory_data.
+	data_ptr_t LoadSlowPath();
 	//! Reserves a free slot in the buffer and returns the corresponding offset, marks the buffer as modified.
 	uint32_t AllocateSegment(const idx_t bitmask_count, const idx_t available_segments);
 	//! Frees the slot at the given offset in the current buffer.
@@ -110,11 +119,9 @@ private:
 	idx_t allocation_size;
 
 	//! True: the in-memory buffer is no longer consistent with its optional copy on disk.
-	bool dirty;
+	atomic<bool> dirty;
 	//! True: can be vacuumed after the vacuum operation.
 	bool vacuum;
-	//! True: has been loaded from disk.
-	bool loaded;
 
 	//! Partial block id and offset
 	BlockPointer block_pointer;
@@ -124,23 +131,35 @@ private:
 	shared_ptr<BlockHandle> block_handle;
 	//! The lock for this fixed size buffer handle
 	mutex lock;
+	//! Published after the copy completes. The handle stays pinned for the lifetime of the buffer.
+	atomic<data_ptr_t> in_memory_data {nullptr};
 };
 
 class SegmentHandle {
 public:
 	SegmentHandle() = delete;
-	SegmentHandle(FixedSizeBuffer &buffer_p, const idx_t offset);
+	inline SegmentHandle(FixedSizeBuffer &buffer_p, const idx_t offset) : buffer_ptr(buffer_p) {
+		auto base_ptr = buffer_ptr->GetInMemoryDataFast();
+		if (DUCKDB_UNLIKELY(!base_ptr)) {
+			base_ptr = buffer_ptr->LoadSlowPath();
+		}
+		ptr = base_ptr + offset;
+#ifdef D_ASSERT_IS_ENABLED
+		buffer_ptr->readers++;
+#endif
+	}
 
 	~SegmentHandle() {
 		if (!buffer_ptr) {
 			return;
 		}
+#ifdef D_ASSERT_IS_ENABLED
 		buffer_ptr->readers--;
+#endif
 		buffer_ptr = nullptr;
 		ptr = nullptr;
 
 		// FIXME: Enable unpinning buffers with zero readers while preventing oscillation.
-		// FIXME: loaded must be set to true.
 	}
 
 	SegmentHandle(const SegmentHandle &) = delete;
@@ -154,7 +173,9 @@ public:
 		if (this != &other) {
 			// Decrement reader count for existing handle if it exists
 			if (buffer_ptr) {
+#ifdef D_ASSERT_IS_ENABLED
 				buffer_ptr->readers--;
+#endif
 			}
 			buffer_ptr = other.buffer_ptr;
 			ptr = other.ptr;
@@ -186,8 +207,10 @@ public:
 	}
 
 	void MarkModified() {
-		lock_guard<mutex> l(buffer_ptr->lock);
-		buffer_ptr->dirty = true;
+		// The index lock protects the contents. Repeated visits only need to observe the dirty flag.
+		if (!buffer_ptr->dirty.load(std::memory_order_relaxed)) {
+			buffer_ptr->dirty.store(true, std::memory_order_relaxed);
+		}
 	}
 
 private:
