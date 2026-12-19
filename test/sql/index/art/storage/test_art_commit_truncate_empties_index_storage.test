@@ -1,0 +1,304 @@
+# name: test/sql/index/art/storage/test_art_commit_truncate_empties_index_storage.test
+# description: Emptying persisted ART indexes at commit frees their blocks, and survives restarts and WAL replay
+# group: [storage]
+
+require skip_reload
+
+load {TEST_DIR}/art_commit_truncate_empties_index.db
+
+statement ok
+CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, d DATE NOT NULL, UNIQUE (a, b, d));
+
+statement ok
+CREATE INDEX t_b ON t (b);
+
+statement ok
+CREATE TABLE sizes (round INTEGER, total_blocks BIGINT);
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+# the indexes are on disk and not loaded before the TRUNCATE commits
+
+restart
+
+statement ok
+CALL enable_logging(level='debug')
+
+statement ok
+TRUNCATE t
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table t at once'
+----
+1
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement error
+INSERT INTO t VALUES (0, 0, DATE '2026-01-05')
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+query I
+SELECT count(*) FROM t WHERE b = 3
+----
+10000
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
+
+# repeat: the blocks of the emptied indexes are reused, so the file does not grow
+
+restart
+
+statement ok
+TRUNCATE t
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
+
+restart
+
+statement ok
+TRUNCATE t
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 3, total_blocks FROM pragma_database_size();
+
+query I
+SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
+----
+true
+
+statement error
+INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+# replay a TRUNCATE and an insert of the same keys from the WAL, without a checkpoint
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint = '1TB';
+
+restart
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint = '1TB';
+
+statement ok
+TRUNCATE t
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(1000) r(i);
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+1000
+
+statement error
+INSERT INTO t VALUES (0, 0, DATE '2026-01-05')
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(1000, 200000) r(i);
+
+query I
+SELECT count(*) FROM t WHERE b = 3
+----
+10000
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+200000
+
+statement error
+INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+# a commit that fails after swapping in the empty indexes swaps the old ones back, and their blocks stay in use
+
+statement ok
+DELETE FROM sizes
+
+statement ok
+INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
+
+statement ok
+SET debug_force_commit_failure = true
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE t
+
+statement error
+COMMIT
+----
+Forced commit failure
+
+statement ok
+SET debug_force_commit_failure = false
+
+query I
+SELECT count(*) FROM t
+----
+200000
+
+statement error
+INSERT INTO t VALUES (0, 0, DATE '2026-01-05')
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+query I
+SELECT count(*) FROM t WHERE b = 3
+----
+10000
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
+
+query I
+SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
+----
+true
+
+statement error
+INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+# a failed revert invalidates the database; reattached, it still has every row and key
+
+statement ok
+ATTACH '{TEST_DIR}/art_commit_truncate_revert.db' AS r;
+
+statement ok
+CREATE TABLE r.t (a BIGINT NOT NULL, b BIGINT NOT NULL, d DATE NOT NULL, UNIQUE (a, b, d));
+
+statement ok
+INSERT INTO r.t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT r;
+
+statement ok
+SET debug_force_commit_failure = true
+
+statement ok
+SET debug_force_commit_revert_failure = true
+
+statement error
+TRUNCATE r.t
+----
+Forced commit failure
+
+statement ok
+SET debug_force_commit_failure = false
+
+statement ok
+SET debug_force_commit_revert_failure = false
+
+statement error
+SELECT count(*) FROM r.t
+----
+<REGEX>:.*has been invalidated.*
+
+statement ok
+DETACH r
+
+statement ok
+ATTACH '{TEST_DIR}/art_commit_truncate_revert.db' AS r;
+
+query I
+SELECT count(*) FROM r.t
+----
+200000
+
+statement error
+INSERT INTO r.t VALUES (0, 0, DATE '2026-01-05')
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
+
+# the index holds exactly the rows: no key is missing and none is stale
+
+statement ok
+INSERT INTO r.t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(250000) r(i) ON CONFLICT DO NOTHING
+
+query I
+SELECT count(*) FROM r.t
+----
+250000
+
+statement ok
+TRUNCATE r.t
+
+statement ok
+INSERT INTO r.t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(1000) r(i)
+
+query I
+SELECT count(*) FROM r.t
+----
+1000
