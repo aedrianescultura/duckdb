@@ -98,6 +98,8 @@ public:
 	UndoBufferProperties GetUndoProperties();
 	//! Whether the transaction deleted committed rows of the table (or of another version of it, see ALTER)
 	bool DeletedFrom(DataTable &table);
+	//! The number of committed rows the transaction deleted from the table and its other versions
+	idx_t DeletedRowCount(DataTable &table);
 
 	//! Pushes the undo entry of a delete (DELETE_TUPLE) or of an update's markers (UPDATE_ROWS) in one vector
 	void PushWrite(UndoFlags type, DuckTableEntry &table_entry, RowVersionManager &info, idx_t vector_idx,
@@ -133,8 +135,8 @@ private:
 	unique_ptr<LocalStorage> storage;
 	//! Guards deleted_tables against the concurrent deletes of connections sharing the transaction
 	mutex deleted_tables_lock;
-	//! The tables the transaction deleted committed rows from
-	reference_set_t<DataTableInfo> deleted_tables;
+	//! The tables the transaction deleted committed rows from, with the number of rows
+	reference_map_t<DataTableInfo, idx_t> deleted_tables;
 	//! Guards checkpoint_lock and vacuum_lock (statements of the transaction can run concurrently)
 	mutex lock_keys_lock;
 	//! Lock that prevents checkpoints from starting

@@ -10,6 +10,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/index_entry.hpp"
 #include "duckdb/storage/write_ahead_log.hpp"
 #include "duckdb/transaction/cleanup_state.hpp"
 #include "duckdb/transaction/commit_state.hpp"
@@ -23,6 +24,9 @@ constexpr uint32_t UNDO_ENTRY_HEADER_SIZE = sizeof(UndoFlags) + sizeof(uint32_t)
 
 UndoBuffer::UndoBuffer(DuckTransaction &transaction_p, DatabaseInstance &db)
     : transaction(transaction_p), allocator(db.GetBufferManager(), true) {
+}
+
+UndoBuffer::~UndoBuffer() {
 }
 
 UndoBufferReference UndoBuffer::CreateEntry(UndoFlags type, idx_t len) {
@@ -193,14 +197,17 @@ void UndoBuffer::Commit(UndoBuffer::IteratorState &iterator_state, CommitInfo &i
 	allocator.ReleaseHeadPin();
 	active_transaction_state = info.active_transactions;
 
-	CommitState state(transaction, info.commit_id, active_transaction_state, CommitMode::COMMIT);
+	CommitState state(transaction, info.commit_id, active_transaction_state, CommitMode::COMMIT, index_swaps);
 	IterateEntries(iterator_state, [&](UndoFlags type, data_ptr_t data) { state.CommitEntry(type, data, info); });
+	state.SwapDeferredIndexes(info);
 	state.Verify();
 }
 
 void UndoBuffer::RevertCommit(UndoBuffer::IteratorState &end_state, transaction_t transaction_id) {
-	CommitState state(transaction, transaction_id, active_transaction_state, CommitMode::REVERT_COMMIT);
+	CommitState state(transaction, transaction_id, active_transaction_state, CommitMode::REVERT_COMMIT, index_swaps);
+	state.RevertIndexSwaps();
 	ReverseIterateEntries(end_state, [&](UndoFlags type, data_ptr_t data) { state.RevertCommit(type, data); });
+	index_swaps.tables.clear();
 
 	state.Verify();
 }
