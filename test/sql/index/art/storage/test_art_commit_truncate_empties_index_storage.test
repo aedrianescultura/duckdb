@@ -1,5 +1,5 @@
 # name: test/sql/index/art/storage/test_art_commit_truncate_empties_index_storage.test
-# description: Emptying persisted ART indexes at commit frees their blocks, and survives restarts and WAL replay
+# description: Emptying persisted ART indexes at commit survives restarts, WAL replay and a failed commit
 # group: [storage]
 
 require skip_reload
@@ -11,9 +11,6 @@ CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, d DATE NOT NULL, UNIQUE (a
 
 statement ok
 CREATE INDEX t_b ON t (b);
-
-statement ok
-CREATE TABLE sizes (round INTEGER, total_blocks BIGINT);
 
 statement ok
 INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
@@ -61,54 +58,6 @@ SELECT count(*) FROM t WHERE b = 3
 
 statement ok
 CHECKPOINT;
-
-statement ok
-INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
-
-# repeat: the blocks of the emptied indexes are reused, so the file does not grow
-
-restart
-
-statement ok
-TRUNCATE t
-
-statement ok
-CHECKPOINT;
-
-restart
-
-statement ok
-INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
-
-statement ok
-CHECKPOINT;
-
-statement ok
-INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
-
-restart
-
-statement ok
-TRUNCATE t
-
-statement ok
-CHECKPOINT;
-
-restart
-
-statement ok
-INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
-
-statement ok
-CHECKPOINT;
-
-statement ok
-INSERT INTO sizes SELECT 3, total_blocks FROM pragma_database_size();
-
-query I
-SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
-----
-true
 
 statement error
 INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
@@ -172,13 +121,7 @@ INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
 ----
 <REGEX>:Constraint Error:.*violates unique constraint.*
 
-# a commit that fails after swapping in the empty indexes swaps the old ones back, and their blocks stay in use
-
-statement ok
-DELETE FROM sizes
-
-statement ok
-INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
+# a commit that fails after swapping in the empty indexes swaps the old ones back
 
 statement ok
 SET debug_force_commit_failure = true
@@ -216,14 +159,6 @@ statement ok
 CHECKPOINT;
 
 restart
-
-statement ok
-INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
-
-query I
-SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
-----
-true
 
 statement error
 INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)

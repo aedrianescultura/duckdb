@@ -1,0 +1,134 @@
+# name: test/sql/index/art/storage/test_art_commit_truncate_empties_index_blocks.test
+# description: Emptying persisted ART indexes at commit frees their blocks for reuse, and a reverted commit keeps them
+# group: [storage]
+
+require skip_reload
+
+load {TEST_DIR}/art_commit_truncate_empties_index_blocks.db
+
+statement ok
+CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, d DATE NOT NULL, UNIQUE (a, b, d));
+
+statement ok
+CREATE INDEX t_b ON t (b);
+
+statement ok
+CREATE TABLE sizes (round INTEGER, total_blocks BIGINT);
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+# each round empties the indexes at commit and refills them: their blocks are reused, so the file does not grow
+
+restart
+
+statement ok
+TRUNCATE t
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
+
+restart
+
+statement ok
+TRUNCATE t
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
+
+restart
+
+statement ok
+TRUNCATE t
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t SELECT i // 20, i % 20, DATE '2026-01-05' + 7 * (i % 104)::INT FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+INSERT INTO sizes SELECT 3, total_blocks FROM pragma_database_size();
+
+query I
+SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
+----
+true
+
+# a commit that fails after swapping in the empty indexes swaps the old ones back, and their blocks stay in use
+
+statement ok
+DELETE FROM sizes
+
+statement ok
+INSERT INTO sizes SELECT 1, total_blocks FROM pragma_database_size();
+
+statement ok
+SET debug_force_commit_failure = true
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE t
+
+statement error
+COMMIT
+----
+Forced commit failure
+
+statement ok
+SET debug_force_commit_failure = false
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO sizes SELECT 2, total_blocks FROM pragma_database_size();
+
+query I
+SELECT max(total_blocks) - min(total_blocks) <= 2 FROM sizes
+----
+true
+
+query I
+SELECT count(*) FROM t
+----
+200000
+
+statement error
+INSERT INTO t VALUES (9999, 19, DATE '2026-01-05' + 49)
+----
+<REGEX>:Constraint Error:.*violates unique constraint.*
