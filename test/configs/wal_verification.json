@@ -75,6 +75,12 @@
       ]
     },
     {
+      "reason": "FIXME: The database file grows across checkpoints under this config, as in the vacuum_*_cleanup tests.",
+      "paths": [
+        "test/sql/index/art/storage/test_art_commit_truncate_empties_index_blocks.test"
+      ]
+    },
+    {
       "reason": "FIXME: Internal Exception.",
       "paths": [
         "test/sql/alter/add_pk/test_add_pk_with_generated_column.test",

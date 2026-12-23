@@ -200,6 +200,8 @@ public:
 	IndexCheckpointResult Checkpoint(TableIndexWriter &writer);
 	//! Install a shadow index in place of the current live index.
 	void InstallShadow(unique_ptr<BoundIndex> shadow_index);
+	//! Installs index (or an empty copy) and its removal commit; returns the previous index and commit
+	unique_ptr<BoundIndex> SwapIndex(unique_ptr<BoundIndex> index, transaction_t &removal_commit);
 	//! Serializes the bound physical index for the write-ahead log.
 	IndexStorageInfo SerializeToWAL(const StorageVersion version);
 	//! Merges checkpoint deltas into the bound physical index and marks the checkpoint as written.

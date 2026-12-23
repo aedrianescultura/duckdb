@@ -1,0 +1,186 @@
+# name: test/sql/index/art/constraints/test_art_commit_truncate_foreign_keys.test
+# description: Emptying the ART indexes of tables with foreign keys at commit keeps the foreign-key checks correct
+# group: [constraints]
+
+statement ok
+CREATE TABLE p (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id));
+
+statement ok
+INSERT INTO p SELECT i, i FROM range(10000) r(i);
+
+statement ok
+INSERT INTO c SELECT i, i % 10000 FROM range(20000) r(i);
+
+statement ok
+CALL enable_logging(level='debug')
+
+# the referenced table cannot be emptied while rows reference it
+
+statement error
+TRUNCATE p
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+query I
+SELECT count(*) FROM p
+----
+10000
+
+# truncating the referencing table empties its primary key and its foreign-key index
+
+statement ok
+TRUNCATE c
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table c at once'
+----
+1
+
+# no key of p is referenced any more
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement ok
+INSERT INTO p VALUES (1, 1)
+
+# with no references left, the referenced table can be truncated too
+
+statement ok
+TRUNCATE p
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table p at once'
+----
+1
+
+# the foreign-key checks work on the emptied indexes
+
+statement error
+INSERT INTO c VALUES (0, 0)
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+statement ok
+INSERT INTO p SELECT i, i FROM range(10000) r(i);
+
+statement ok
+INSERT INTO c SELECT i, i % 10000 FROM range(20000) r(i);
+
+statement error
+INSERT INTO c VALUES (0, 5)
+----
+<REGEX>:Constraint Error:.*violates primary key constraint.*
+
+statement error
+INSERT INTO c VALUES (20000, 10000)
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+statement error
+DELETE FROM p WHERE id = 3
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+statement ok
+DELETE FROM c WHERE pid = 3
+
+statement ok
+DELETE FROM p WHERE id = 3
+
+# the foreign-key check does not see deletes of the same transaction, so both tables cannot be emptied in one
+# transaction (a documented limitation); emptying them in two commits takes the fast path for each
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM c
+
+statement error
+DELETE FROM p
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*still referenced.*
+
+statement ok
+ROLLBACK
+
+query II
+SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c)
+----
+9999	19998
+
+statement ok
+DELETE FROM c
+
+statement ok
+DELETE FROM p
+
+query II
+SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c)
+----
+0	0
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table p at once' OR message = 'Commit emptied the indexes of table c at once'
+----
+4
+
+statement ok
+INSERT INTO p SELECT i, i FROM range(10000) r(i);
+
+statement ok
+INSERT INTO c SELECT i, i % 10000 FROM range(20000) r(i);
+
+statement error
+DELETE FROM p WHERE id = 3
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+# a table that references itself
+
+statement ok
+CREATE TABLE s (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES s (id));
+
+statement ok
+INSERT INTO s SELECT i, NULL FROM range(1000) r(i);
+
+statement ok
+INSERT INTO s SELECT i, i - 1000 FROM range(1000, 2000) r(i);
+
+# rows that reference each other cannot be deleted in one statement (a documented limitation)
+
+statement error
+TRUNCATE s
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*still referenced.*
+
+statement ok
+DELETE FROM s WHERE parent IS NOT NULL
+
+statement ok
+TRUNCATE s
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table s at once'
+----
+1
+
+statement error
+INSERT INTO s VALUES (1, 0)
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*
+
+statement ok
+INSERT INTO s SELECT i, NULL FROM range(1000) r(i);
+
+statement ok
+INSERT INTO s SELECT i, i - 1000 FROM range(1000, 2000) r(i);
+
+statement error
+DELETE FROM s WHERE id = 5
+----
+<REGEX>:Constraint Error:.*Violates foreign key constraint.*

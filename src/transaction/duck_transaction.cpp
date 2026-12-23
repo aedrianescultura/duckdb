@@ -119,13 +119,19 @@ void DuckTransaction::PushWrite(UndoFlags type, DuckTableEntry &table_entry, Row
 	std::copy_n(written.previous_ids, written.previous_id_count, delete_info->GetPreviousIds());
 	if (type == UndoFlags::DELETE_TUPLE) {
 		lock_guard<mutex> guard(deleted_tables_lock);
-		deleted_tables.insert(*table_entry.GetStorage().GetDataTableInfo());
+		deleted_tables[*table_entry.GetStorage().GetDataTableInfo()] += written.count;
 	}
 }
 
 bool DuckTransaction::DeletedFrom(DataTable &table) {
 	lock_guard<mutex> guard(deleted_tables_lock);
 	return deleted_tables.find(*table.GetDataTableInfo()) != deleted_tables.end();
+}
+
+idx_t DuckTransaction::DeletedRowCount(DataTable &table) {
+	lock_guard<mutex> guard(deleted_tables_lock);
+	auto entry = deleted_tables.find(*table.GetDataTableInfo());
+	return entry == deleted_tables.end() ? 0 : entry->second;
 }
 
 void DuckTransaction::PushAppend(DuckTableEntry &table_entry, idx_t start_row, idx_t row_count) {

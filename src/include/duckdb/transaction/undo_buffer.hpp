@@ -12,17 +12,37 @@
 #include "duckdb/common/enums/undo_flags.hpp"
 #include "duckdb/transaction/undo_buffer_allocator.hpp"
 #include "duckdb/common/enums/active_transaction_state.hpp"
+#include "duckdb/common/reference_map.hpp"
 
 namespace duckdb {
 class BufferManager;
 class ClientContext;
 class DatabaseInstance;
 class CommitDropState;
+class BoundIndex;
+class DataTable;
+class IndexEntry;
 class DuckTransaction;
 class StorageCommitState;
 class WriteAheadLog;
 struct UndoBufferPointer;
 struct CommitInfo;
+
+//! An index that a commit replaced with an empty copy
+struct SwappedIndex {
+	shared_ptr<IndexEntry> entry;
+	unique_ptr<BoundIndex> old_index;
+	//! The entry's last removal commit before the swap
+	transaction_t old_removal_commit;
+};
+
+//! The tables whose indexes a commit empties at once
+struct IndexSwapState {
+	//! Tables whose deleted rows a revert must not re-add
+	reference_set_t<DataTable> tables;
+	//! The replaced indexes, swapped back by a revert
+	vector<SwappedIndex> swapped;
+};
 
 struct UndoBufferProperties {
 	idx_t estimated_size = 0;
@@ -47,6 +67,7 @@ public:
 
 public:
 	explicit UndoBuffer(DuckTransaction &transaction, DatabaseInstance &db);
+	~UndoBuffer();
 
 	//! Write a specified entry to the undo buffer
 	UndoBufferReference CreateEntry(UndoFlags type, idx_t len);
@@ -71,6 +92,7 @@ private:
 	DuckTransaction &transaction;
 	UndoBufferAllocator allocator;
 	ActiveTransactionState active_transaction_state = ActiveTransactionState::UNSET;
+	IndexSwapState index_swaps;
 	//! Number of entries already cleaned up, so that a cleanup that threw part-way can be resumed
 	idx_t cleaned_up_entries = 0;
 

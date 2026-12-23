@@ -11,10 +11,17 @@
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/logging/log_manager.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/storage/block_manager.hpp"
 #include "duckdb/storage/table/chunk_info.hpp"
 #include "duckdb/storage/table/column_data.hpp"
+#include "duckdb/storage/table/index_entry.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/row_version_manager.hpp"
 #include "duckdb/storage/table/table_index_list.hpp"
 #include "duckdb/storage/table/update_segment.hpp"
@@ -38,6 +45,10 @@ CommitDropState::CommitDropState(optional_ptr<BlockManager> block_manager) : blo
 
 void CommitDropState::DropBlock(block_id_t block_id) {
 	dropped_block_ids.push_back(block_id);
+}
+
+void CommitDropState::AddFinalizer(std::function<void()> finalizer) {
+	finalizers.push_back(std::move(finalizer));
 }
 
 void CommitDropState::RemoveIndex(TableIndexList &indexes, idx_t index_oid) {
@@ -78,17 +89,22 @@ void CommitDropState::FinalizeCommit() {
 	}
 	dropped_block_ids.clear();
 	pending_index_removals.clear();
+	for (auto &finalizer : finalizers) {
+		finalizer();
+	}
+	finalizers.clear();
 }
 
 bool CommitDropState::Empty() const {
-	return dropped_block_ids.empty() && pending_index_removals.empty() && dropped_tables.empty();
+	return dropped_block_ids.empty() && pending_index_removals.empty() && dropped_tables.empty() && finalizers.empty();
 }
 
 //===--------------------------------------------------------------------===//
 // IndexDataRemover
 //===--------------------------------------------------------------------===//
-IndexDataRemover::IndexDataRemover(DuckTransaction &transaction_p, Context &context, IndexRemovalType removal_type)
-    : transaction(transaction_p), context(context), removal_type(removal_type) {
+IndexDataRemover::IndexDataRemover(DuckTransaction &transaction_p, Context &context, IndexRemovalType removal_type,
+                                   optional_ptr<IndexSwapState> index_swaps)
+    : transaction(transaction_p), context(context), removal_type(removal_type), index_swaps(index_swaps) {
 }
 
 bool IndexDataRemover::PushDelete(DeleteInfo &info) {
@@ -96,6 +112,21 @@ bool IndexDataRemover::PushDelete(DeleteInfo &info) {
 	if (!version_table.HasIndexes()) {
 		// this table has no indexes: no cleanup to be done
 		return false;
+	}
+	if (index_swaps) {
+		const bool removes_rows =
+		    removal_type == IndexRemovalType::MAIN_INDEX_ONLY || removal_type == IndexRemovalType::MAIN_INDEX;
+		const bool defer = removes_rows && DeferRemoval(version_table);
+		if (defer || index_swaps->tables.find(version_table) != index_swaps->tables.end()) {
+#ifdef DEBUG
+			verify_indexes.insert(make_pair(reference<DataTable>(version_table), version_table.GetDataTableInfo()));
+#endif
+			if (defer) {
+				index_swaps->tables.insert(version_table);
+			}
+			// deferred, or a revert of rows that were never removed
+			return false;
+		}
 	}
 
 	idx_t count = 0;
@@ -112,6 +143,184 @@ bool IndexDataRemover::PushDelete(DeleteInfo &info) {
 	}
 	Flush(version_table, row_numbers, count);
 	return removal_type == IndexRemovalType::MAIN_INDEX;
+}
+
+//! Why a row group may have a row that stays live after this commit, or nullptr if it has none.
+//! Each version vector visited uses up one unit of budget; running out counts as live.
+static const char *FindLiveRow(const RowGroup &row_group, const ScanOptions &options, idx_t &budget) {
+	const idx_t count = row_group.count;
+	auto vinfo = row_group.GetVersionInfoIfLoaded();
+	if (!vinfo) {
+		return count > 0 ? "a row stays live" : nullptr;
+	}
+	for (idx_t start = 0, vector_idx = 0; start < count; start += STANDARD_VECTOR_SIZE, vector_idx++) {
+		if (budget == 0) {
+			return "the live-row check ran out of budget";
+		}
+		budget--;
+		if (vinfo->GetRowCount(options, vector_idx, MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - start)) > 0) {
+			return "a row stays live";
+		}
+	}
+	return nullptr;
+}
+
+//! Why the commit cannot replace this index with an empty copy, or nullptr if it can
+static const char *FindSwapBlocker(IndexEntry &entry) {
+	if (entry.GetBindState() != IndexBindState::BOUND) {
+		return "is not bound";
+	}
+	if (entry.IsBuilding()) {
+		return "is being built";
+	}
+	if (entry.GetIndexType() != ART::TYPE_NAME) {
+		return "is not an ART index";
+	}
+	auto handle = entry.GetReadHandle<BoundIndex>();
+	if (handle.FindDelta(IndexDeltaType::REMOVED_DATA) || handle.FindDelta(IndexDeltaType::ADDED_DATA)) {
+		return "has pending checkpoint changes";
+	}
+	return nullptr;
+}
+
+//! The live-row check visits at most DEFER_MIN_VECTORS plus one version vector per DEFER_ROWS_PER_VECTOR rows
+//! the commit deletes, which keeps it a small share of the per-row removal it can replace
+static constexpr idx_t DEFER_MIN_VECTORS = 64;
+static constexpr idx_t DEFER_ROWS_PER_VECTOR = 4;
+
+//! Why a row may stay live after this commit, or nullptr if none does. Never loads row groups: unloaded ones count
+//! as live.
+static const char *FindLiveRowAfterCommit(DataTable &table, transaction_t transaction_id, idx_t budget) {
+	ScanOptions options(TransactionData(0, VisibilityBound::Through(transaction_id)));
+	options.insert_type = InsertedScanType::ALL_ROWS;
+	options.delete_type = DeletedScanType::OMIT_COMMITTED_DELETES;
+	auto row_groups = table.GetRowGroupCollection()->GetRowGroups();
+	const idx_t total = row_groups->GetRowGroupCountWithoutLoading();
+	idx_t loaded;
+	{
+		auto l = row_groups->Lock();
+		loaded = row_groups->GetLoadedSegmentCount(l);
+	}
+	if (loaded < total) {
+		return "a row group is not loaded";
+	}
+	// alternate between both ends: deleting the oldest or the newest rows leaves a live row at the other end
+	idx_t front = 0;
+	idx_t back = loaded;
+	for (bool from_back = true; front < back; from_back = !from_back) {
+		const idx_t index = from_back ? --back : front++;
+		auto node = row_groups->GetSegmentByIndex(UnsafeNumericCast<int64_t>(index));
+		if (!node) {
+			return "a row group is not loaded";
+		}
+		if (auto live_row = FindLiveRow(node->GetNode(), options, budget)) {
+			return live_row;
+		}
+	}
+	return nullptr;
+}
+
+string IndexDataRemover::FindDeferBlocker(DataTable &table) {
+	if (removal_type != IndexRemovalType::MAIN_INDEX_ONLY) {
+		// they may still read the old keys, which removing rows one by one keeps for them
+		return "other transactions have used the database";
+	}
+	// an altered version shares the indexes but not the rows of the current table
+	if (!table.IsMainTable()) {
+		return "the rows were deleted from a version of the table that ALTER replaced";
+	}
+	if (transaction.GetTransactionManager().Cast<DuckTransactionManager>().GetActiveCheckpoint().IsValid()) {
+		return "a checkpoint is running";
+	}
+	for (const auto &entry : table.GetDataTableInfo()->GetIndexes().IndexEntries()) {
+		if (auto blocker = FindSwapBlocker(*entry)) {
+			return StringUtil::Format("index %s %s", SQLIdentifier(entry->GetName()), blocker);
+		}
+	}
+	const idx_t budget = DEFER_MIN_VECTORS + transaction.DeletedRowCount(table) / DEFER_ROWS_PER_VECTOR;
+	auto live_row = FindLiveRowAfterCommit(table, transaction.GetTransactionId(), budget);
+	return live_row ? live_row : string();
+}
+
+bool IndexDataRemover::DeferRemoval(DataTable &table) {
+	if (index_swaps->tables.find(table) != index_swaps->tables.end()) {
+		return true;
+	}
+	auto &table_info = *table.GetDataTableInfo();
+	if (non_deferred_tables.find(table_info) != non_deferred_tables.end()) {
+		return false;
+	}
+	// the rows of this entry are already committed and a revert would not reach them: nothing may throw from here
+	// on except a database-invalidating error. Deferring is only an optimization and the check changes nothing, so
+	// any other error falls back to removing rows one by one.
+	string blocker;
+	try {
+		blocker = FindDeferBlocker(table);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (Exception::InvalidatesDatabase(error.Type())) {
+			throw;
+		}
+		blocker = "the check failed: " + error.RawMessage();
+	} catch (...) {
+		blocker = "the check failed";
+	}
+	if (blocker.empty()) {
+		return true;
+	}
+	non_deferred_tables.insert(table_info);
+	try {
+		DUCKDB_LOG_DEBUG(transaction.manager.GetDB().GetDatabase(),
+		                 "Commit removes the deleted rows of table %s from its indexes one by one: %s",
+		                 SQLIdentifier(table_info.GetTableName()), blocker);
+	} catch (...) { // NOLINT: a failed log line must not fail the commit
+	}
+	return false;
+}
+
+void IndexDataRemover::SwapDeferred(CommitDropState &drop_state) {
+	if (index_swaps->tables.empty()) {
+		return;
+	}
+	// versions of a table share its indexes: swap each index once
+	reference_set_t<DataTableInfo> table_infos;
+	vector<shared_ptr<IndexEntry>> entries;
+	for (auto &table : index_swaps->tables) {
+		auto &table_info = *table.get().GetDataTableInfo();
+		if (!table_infos.insert(table_info).second) {
+			continue;
+		}
+		DUCKDB_LOG_DEBUG(transaction.manager.GetDB().GetDatabase(), "Commit emptied the indexes of table %s at once",
+		                 SQLIdentifier(table_info.GetTableName()));
+		for (auto entry : table_info.GetIndexes().IndexEntries()) {
+			// unreachable: no commit entry changes an index after deferral. Fail before detaching any index
+			if (FindSwapBlocker(*entry)) {
+				throw InternalException("Index changed between deferring its removals and emptying it");
+			}
+			entries.push_back(std::move(entry));
+		}
+	}
+	// freed at FinalizeCommit; a revert before that swaps the old index back
+	auto &swaps = *index_swaps;
+	drop_state.AddFinalizer([&swaps]() {
+		swaps.swapped.clear();
+		swaps.tables.clear();
+	});
+	// reserve so each swap is recorded for a revert even if a later empty copy fails to allocate
+	swaps.swapped.reserve(swaps.swapped.size() + entries.size());
+	for (auto &entry : entries) {
+		transaction_t removal_commit = transaction.commit_id;
+		auto old_index = entry->SwapIndex(nullptr, removal_commit);
+		swaps.swapped.push_back(SwappedIndex {entry, std::move(old_index), removal_commit});
+	}
+}
+
+void IndexDataRemover::RevertSwaps() {
+	auto &swapped = index_swaps->swapped;
+	for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) {
+		it->entry->SwapIndex(std::move(it->old_index), it->old_removal_commit);
+	}
+	index_swaps->swapped.clear();
 }
 
 void IndexDataRemover::Verify() {
@@ -158,11 +367,19 @@ void IndexDataRemover::Flush(DataTable &table, row_t *row_numbers, idx_t count) 
 // CommitState
 //===--------------------------------------------------------------------===//
 CommitState::CommitState(DuckTransaction &transaction_p, transaction_t commit_id,
-                         ActiveTransactionState transaction_state, CommitMode commit_mode)
+                         ActiveTransactionState transaction_state, CommitMode commit_mode, IndexSwapState &index_swaps)
     : transaction(transaction_p), commit_id(commit_id),
       index_data_remover(transaction, transaction.manager.GetDB().GetContext(),
-                         GetIndexRemovalType(transaction_state, commit_mode)) {
+                         GetIndexRemovalType(transaction_state, commit_mode), index_swaps) {
 	D_ASSERT(commit_mode != CommitMode::COMMIT || IsCommitted(commit_id));
+}
+
+void CommitState::SwapDeferredIndexes(CommitInfo &info) {
+	index_data_remover.SwapDeferred(*info.drop_state);
+}
+
+void CommitState::RevertIndexSwaps() {
+	index_data_remover.RevertSwaps();
 }
 
 IndexRemovalType CommitState::GetIndexRemovalType(ActiveTransactionState transaction_state, CommitMode commit_mode) {

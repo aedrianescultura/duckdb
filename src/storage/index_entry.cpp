@@ -642,6 +642,25 @@ void IndexEntry::InstallShadow(unique_ptr<BoundIndex> shadow_index) {
 	InstallShadowInternal(std::move(shadow_index));
 }
 
+unique_ptr<BoundIndex> IndexEntry::SwapIndex(unique_ptr<BoundIndex> index, transaction_t &removal_commit) {
+	auto entry_lock = lock.GetExclusiveLock();
+	D_ASSERT(owned_index && owned_index->IsBound() && !building);
+	const auto previous_removal_commit = last_removal_commit;
+	if (!index) {
+		// copy before detaching: a failure leaves the current index in place
+		auto &bound_index = owned_index->Cast<BoundIndex>();
+		index = bound_index.CreateEmptyCopy(bound_index.GetConstraintType());
+		// emptying is a removal: like RemoveFromIndex, never lower the last removal commit
+		last_removal_commit = MaxValue(last_removal_commit, removal_commit);
+	} else {
+		last_removal_commit = removal_commit;
+	}
+	removal_commit = previous_removal_commit;
+	auto old_index = unique_ptr_cast<Index, BoundIndex>(std::move(owned_index));
+	owned_index = std::move(index);
+	return old_index;
+}
+
 void IndexEntry::InstallShadowInternal(unique_ptr<BoundIndex> shadow_index) {
 	if (!shadow_index) {
 		return;

@@ -16,6 +16,8 @@
 #include "duckdb/storage/block.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 
+#include <functional>
+
 namespace duckdb {
 class BlockManager;
 class CatalogEntry;
@@ -53,6 +55,8 @@ public:
 	void DropTable(shared_ptr<DataTable> table);
 	//! Registers the on-disk blocks of dropped tables. Marks nothing, so a failure leaves nothing freed
 	void FreeTables(const vector<shared_ptr<DataTable>> &tables);
+	//! Register a function that FinalizeCommit calls
+	void AddFinalizer(std::function<void()> finalizer);
 	//! Register an index to be removed from a table's index list during FinalizeCommit. Index removal will drop in
 	//! memory index data and also marks all blocks on disk as free blocks allowing for reclamation. Block marking for
 	//! indexes is handled implicitly along destruction paths for index memory.
@@ -69,18 +73,28 @@ private:
 	vector<block_id_t> dropped_block_ids;
 	vector<PendingIndexRemoval> pending_index_removals;
 	vector<shared_ptr<DataTable>> dropped_tables;
+	vector<std::function<void()>> finalizers;
 };
 
 struct IndexDataRemover {
 public:
-	explicit IndexDataRemover(DuckTransaction &transaction, Context &context, IndexRemovalType removal_type);
+	explicit IndexDataRemover(DuckTransaction &transaction, Context &context, IndexRemovalType removal_type,
+	                          optional_ptr<IndexSwapState> index_swaps = nullptr);
 
 	//! Removes the deleted rows from the indexes; returns true if they stay in deleted_rows_in_use
 	bool PushDelete(DeleteInfo &info);
+	//! Replaces the indexes of the deferred tables with empty copies
+	void SwapDeferred(CommitDropState &drop_state);
+	//! Swaps the old indexes back after a failed commit
+	void RevertSwaps();
 	void Verify();
 
 private:
 	void Flush(DataTable &table, row_t *row_numbers, idx_t count);
+	//! Whether SwapDeferred can empty the table's indexes instead; logs why not
+	bool DeferRemoval(DataTable &table);
+	//! Why the table's removals cannot be deferred, or an empty string if they can; may throw
+	string FindDeferBlocker(DataTable &table);
 
 private:
 	DuckTransaction &transaction;
@@ -91,15 +105,21 @@ private:
 	DataChunk chunk;
 	//! Debug mode only - list of indexes to verify
 	reference_map_t<DataTable, shared_ptr<DataTableInfo>> verify_indexes;
+	//! Tables whose indexes are emptied at once
+	optional_ptr<IndexSwapState> index_swaps;
+	//! Tables whose removals cannot be deferred
+	reference_set_t<DataTableInfo> non_deferred_tables;
 };
 
 class CommitState {
 public:
 	explicit CommitState(DuckTransaction &transaction, transaction_t commit_id,
-	                     ActiveTransactionState transaction_state, CommitMode commit_mode);
+	                     ActiveTransactionState transaction_state, CommitMode commit_mode, IndexSwapState &index_swaps);
 
 public:
 	void CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info);
+	void SwapDeferredIndexes(CommitInfo &info);
+	void RevertIndexSwaps();
 	void RevertCommit(UndoFlags type, data_ptr_t data);
 	void Flush();
 	void Verify();
