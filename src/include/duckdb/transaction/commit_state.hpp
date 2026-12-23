@@ -91,10 +91,10 @@ public:
 
 private:
 	void Flush(DataTable &table, row_t *row_numbers, idx_t count);
-	//! Whether SwapDeferred can empty the table's indexes instead
+	//! Whether SwapDeferred can empty the table's indexes instead; logs why not
 	bool DeferRemoval(DataTable &table);
-	//! Checks DeferRemoval's conditions; may throw
-	bool CanDeferRemoval(DataTable &table);
+	//! Why the table's removals cannot be deferred, or an empty string if they can; may throw
+	string FindDeferBlocker(DataTable &table);
 
 private:
 	DuckTransaction &transaction;

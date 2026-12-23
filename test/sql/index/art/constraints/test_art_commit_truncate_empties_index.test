@@ -125,6 +125,11 @@ SELECT count(*) FROM t
 25670
 
 query I
+SELECT message FROM duckdb_logs WHERE message LIKE 'Commit removes the deleted rows of table t %' ORDER BY timestamp DESC LIMIT 1
+----
+Commit removes the deleted rows of table t from its indexes one by one: a row stays live
+
+query I
 SELECT count(*) FROM duckdb_logs WHERE message = 'Commit emptied the indexes of table t at once'
 ----
 4
@@ -309,6 +314,41 @@ INSERT INTO c VALUES (20000, 2)
 statement ok
 INSERT INTO c SELECT i, i FROM range(10000) r(i);
 
+# an open transaction that used the database, even through another table, keeps the commit on per-row removal
+
+statement ok
+CREATE TABLE o (k INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO o SELECT i FROM range(1000) r(i);
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM c
+----
+10001
+
+statement ok con2
+TRUNCATE o
+
+statement ok con1
+COMMIT
+
+query I
+SELECT message FROM duckdb_logs WHERE message LIKE 'Commit removes the deleted rows of table o %' ORDER BY timestamp DESC LIMIT 1
+----
+Commit removes the deleted rows of table o from its indexes one by one: other transactions have used the database
+
+statement ok
+INSERT INTO o SELECT i FROM range(1000) r(i);
+
+statement error
+INSERT INTO o VALUES (999)
+----
+<REGEX>:Constraint Error:.*violates primary key constraint.*
+
 # a primary key and a non-unique index on the same table
 
 statement ok
@@ -371,6 +411,11 @@ INSERT INTO al VALUES (1, 0)
 
 statement ok
 COMMIT
+
+query I
+SELECT message FROM duckdb_logs WHERE message LIKE 'Commit removes the deleted rows of table al %' ORDER BY timestamp DESC LIMIT 1
+----
+Commit removes the deleted rows of table al from its indexes one by one: the rows were deleted from a version of the table that ALTER replaced
 
 statement error
 INSERT INTO al VALUES (1, 0)

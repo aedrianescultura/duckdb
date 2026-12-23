@@ -14,6 +14,7 @@
 #include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/storage/block_manager.hpp"
 #include "duckdb/storage/table/chunk_info.hpp"
@@ -113,7 +114,9 @@ bool IndexDataRemover::PushDelete(DeleteInfo &info) {
 		return false;
 	}
 	if (index_swaps) {
-		const bool defer = removal_type == IndexRemovalType::MAIN_INDEX_ONLY && DeferRemoval(version_table);
+		const bool removes_rows =
+		    removal_type == IndexRemovalType::MAIN_INDEX_ONLY || removal_type == IndexRemovalType::MAIN_INDEX;
+		const bool defer = removes_rows && DeferRemoval(version_table);
 		if (defer || index_swaps->tables.find(version_table) != index_swaps->tables.end()) {
 #ifdef DEBUG
 			verify_indexes.insert(make_pair(reference<DataTable>(version_table), version_table.GetDataTableInfo()));
@@ -142,33 +145,42 @@ bool IndexDataRemover::PushDelete(DeleteInfo &info) {
 	return removal_type == IndexRemovalType::MAIN_INDEX;
 }
 
-//! Whether a row group has a row that stays live after this commit; unknown rows count as live.
-//! Each version vector visited uses up one unit of budget; running out also counts as live.
-static bool RowGroupHasRows(const RowGroup &row_group, const ScanOptions &options, idx_t &budget) {
+//! Why a row group may have a row that stays live after this commit, or nullptr if it has none.
+//! Each version vector visited uses up one unit of budget; running out counts as live.
+static const char *FindLiveRow(const RowGroup &row_group, const ScanOptions &options, idx_t &budget) {
 	const idx_t count = row_group.count;
 	auto vinfo = row_group.GetVersionInfoIfLoaded();
 	if (!vinfo) {
-		return count > 0;
+		return count > 0 ? "a row stays live" : nullptr;
 	}
 	for (idx_t start = 0, vector_idx = 0; start < count; start += STANDARD_VECTOR_SIZE, vector_idx++) {
 		if (budget == 0) {
-			return true;
+			return "the live-row check ran out of budget";
 		}
 		budget--;
 		if (vinfo->GetRowCount(options, vector_idx, MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - start)) > 0) {
-			return true;
+			return "a row stays live";
 		}
 	}
-	return false;
+	return nullptr;
 }
 
-//! Whether the commit can replace this index with an empty copy
-static bool CanSwapIndex(IndexEntry &entry) {
-	if (entry.GetBindState() != IndexBindState::BOUND || entry.IsBuilding() || entry.GetIndexType() != ART::TYPE_NAME) {
-		return false;
+//! Why the commit cannot replace this index with an empty copy, or nullptr if it can
+static const char *FindSwapBlocker(IndexEntry &entry) {
+	if (entry.GetBindState() != IndexBindState::BOUND) {
+		return "is not bound";
+	}
+	if (entry.IsBuilding()) {
+		return "is being built";
+	}
+	if (entry.GetIndexType() != ART::TYPE_NAME) {
+		return "is not an ART index";
 	}
 	auto handle = entry.GetReadHandle<BoundIndex>();
-	return !handle.FindDelta(IndexDeltaType::REMOVED_DATA) && !handle.FindDelta(IndexDeltaType::ADDED_DATA);
+	if (handle.FindDelta(IndexDeltaType::REMOVED_DATA) || handle.FindDelta(IndexDeltaType::ADDED_DATA)) {
+		return "has pending checkpoint changes";
+	}
+	return nullptr;
 }
 
 //! The live-row check visits at most DEFER_MIN_VECTORS plus one version vector per DEFER_ROWS_PER_VECTOR rows
@@ -176,8 +188,9 @@ static bool CanSwapIndex(IndexEntry &entry) {
 static constexpr idx_t DEFER_MIN_VECTORS = 64;
 static constexpr idx_t DEFER_ROWS_PER_VECTOR = 4;
 
-//! Whether a row may stay live after this commit; never loads row groups, unloaded ones count as live
-static bool HasRowsAfterCommit(DataTable &table, transaction_t transaction_id, idx_t budget) {
+//! Why a row may stay live after this commit, or nullptr if none does. Never loads row groups: unloaded ones count
+//! as live.
+static const char *FindLiveRowAfterCommit(DataTable &table, transaction_t transaction_id, idx_t budget) {
 	ScanOptions options(TransactionData(0, VisibilityBound::Through(transaction_id)));
 	options.insert_type = InsertedScanType::ALL_ROWS;
 	options.delete_type = DeletedScanType::OMIT_COMMITTED_DELETES;
@@ -189,7 +202,7 @@ static bool HasRowsAfterCommit(DataTable &table, transaction_t transaction_id, i
 		loaded = row_groups->GetLoadedSegmentCount(l);
 	}
 	if (loaded < total) {
-		return true;
+		return "a row group is not loaded";
 	}
 	// alternate between both ends: deleting the oldest or the newest rows leaves a live row at the other end
 	idx_t front = 0;
@@ -197,26 +210,36 @@ static bool HasRowsAfterCommit(DataTable &table, transaction_t transaction_id, i
 	for (bool from_back = true; front < back; from_back = !from_back) {
 		const idx_t index = from_back ? --back : front++;
 		auto node = row_groups->GetSegmentByIndex(UnsafeNumericCast<int64_t>(index));
-		if (!node || RowGroupHasRows(node->GetNode(), options, budget)) {
-			return true;
+		if (!node) {
+			return "a row group is not loaded";
+		}
+		if (auto live_row = FindLiveRow(node->GetNode(), options, budget)) {
+			return live_row;
 		}
 	}
-	return false;
+	return nullptr;
 }
 
-bool IndexDataRemover::CanDeferRemoval(DataTable &table) {
+string IndexDataRemover::FindDeferBlocker(DataTable &table) {
+	if (removal_type != IndexRemovalType::MAIN_INDEX_ONLY) {
+		// they may still read the old keys, which removing rows one by one keeps for them
+		return "other transactions have used the database";
+	}
 	// an altered version shares the indexes but not the rows of the current table
-	if (!table.IsMainTable() ||
-	    transaction.GetTransactionManager().Cast<DuckTransactionManager>().GetActiveCheckpoint().IsValid()) {
-		return false;
+	if (!table.IsMainTable()) {
+		return "the rows were deleted from a version of the table that ALTER replaced";
+	}
+	if (transaction.GetTransactionManager().Cast<DuckTransactionManager>().GetActiveCheckpoint().IsValid()) {
+		return "a checkpoint is running";
 	}
 	for (const auto &entry : table.GetDataTableInfo()->GetIndexes().IndexEntries()) {
-		if (!CanSwapIndex(*entry)) {
-			return false;
+		if (auto blocker = FindSwapBlocker(*entry)) {
+			return StringUtil::Format("index %s %s", SQLIdentifier(entry->GetName()), blocker);
 		}
 	}
 	const idx_t budget = DEFER_MIN_VECTORS + transaction.DeletedRowCount(table) / DEFER_ROWS_PER_VECTOR;
-	return !HasRowsAfterCommit(table, transaction.GetTransactionId(), budget);
+	auto live_row = FindLiveRowAfterCommit(table, transaction.GetTransactionId(), budget);
+	return live_row ? live_row : string();
 }
 
 bool IndexDataRemover::DeferRemoval(DataTable &table) {
@@ -227,25 +250,32 @@ bool IndexDataRemover::DeferRemoval(DataTable &table) {
 	if (non_deferred_tables.find(table_info) != non_deferred_tables.end()) {
 		return false;
 	}
-	bool can_defer;
+	// the rows of this entry are already committed and a revert would not reach them: nothing may throw from here
+	// on except a database-invalidating error. Deferring is only an optimization and the check changes nothing, so
+	// any other error falls back to removing rows one by one.
+	string blocker;
 	try {
-		can_defer = CanDeferRemoval(table);
+		blocker = FindDeferBlocker(table);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (Exception::InvalidatesDatabase(error.Type())) {
 			throw;
 		}
-		if (error.Type() == ExceptionType::INTERNAL) {
-			// rows of this entry are already committed and a revert would not reach them, as in Flush
-			throw FatalException(error.Message());
-		}
-		// deferring is only an optimization: fall back to removing rows one by one
-		can_defer = false;
+		blocker = "the check failed: " + error.RawMessage();
+	} catch (...) {
+		blocker = "the check failed";
 	}
-	if (!can_defer) {
-		non_deferred_tables.insert(table_info);
+	if (blocker.empty()) {
+		return true;
 	}
-	return can_defer;
+	non_deferred_tables.insert(table_info);
+	try {
+		DUCKDB_LOG_DEBUG(transaction.manager.GetDB().GetDatabase(),
+		                 "Commit removes the deleted rows of table %s from its indexes one by one: %s",
+		                 SQLIdentifier(table_info.GetTableName()), blocker);
+	} catch (...) { // NOLINT: a failed log line must not fail the commit
+	}
+	return false;
 }
 
 void IndexDataRemover::SwapDeferred(CommitDropState &drop_state) {
@@ -264,7 +294,7 @@ void IndexDataRemover::SwapDeferred(CommitDropState &drop_state) {
 		                 SQLIdentifier(table_info.GetTableName()));
 		for (auto entry : table_info.GetIndexes().IndexEntries()) {
 			// unreachable: no commit entry changes an index after deferral. Fail before detaching any index
-			if (!CanSwapIndex(*entry)) {
+			if (FindSwapBlocker(*entry)) {
 				throw InternalException("Index changed between deferring its removals and emptying it");
 			}
 			entries.push_back(std::move(entry));
